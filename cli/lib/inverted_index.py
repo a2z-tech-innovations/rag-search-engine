@@ -1,0 +1,112 @@
+import math
+import os
+import pickle
+from collections import Counter
+
+from .constants import BM25_B, BM25_K1
+from .search_utils import load_movies, tokenize_string
+
+CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "cache")
+
+
+class InvertedIndex:
+    def __init__(self):
+        self.index: dict[str, set[int]] = {}
+        self.docmap: dict[int, dict] = {}
+        self.term_frequencies: dict[int, Counter] = {}
+        self.doc_lengths: dict[int, int] = {}
+        self.index_path = os.path.join(CACHE_DIR, "index.pkl")
+
+    def __add_document(self, doc_id: int, text: str) -> None:
+        if doc_id not in self.term_frequencies:
+            self.term_frequencies[doc_id] = Counter()
+        tokens = tokenize_string(text)
+        self.doc_lengths[doc_id] = len(tokens)
+        for token in tokens:
+            self.index.setdefault(token, set()).add(doc_id)
+            self.term_frequencies[doc_id][token] += 1
+
+    def __get_avg_doc_length(self) -> float:
+        if not self.doc_lengths:
+            return 0.0
+        return sum(self.doc_lengths.values()) / len(self.doc_lengths)
+
+    def bm25(self, doc_id: int, term: str) -> float:
+        return self.get_bm25_tf(doc_id, term) * self.get_bm25_idf(term)
+
+    def bm25_search(self, query: str, limit: int = 5) -> list[tuple[int, dict, float]]:
+        tokens = tokenize_string(query)
+        scores: dict[int, float] = {}
+        for doc_id in self.docmap:
+            total = sum(self.bm25(doc_id, token) for token in tokens)
+            scores[doc_id] = total
+        ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        return [(doc_id, self.docmap[doc_id], score) for doc_id, score in ranked[:limit]]
+
+    def get_bm25_tf(self, doc_id: int, term: str, k1: float = BM25_K1, b: float = BM25_B) -> float:
+        tf = self.get_tf(doc_id, term)
+        avg_dl = self.__get_avg_doc_length()
+        dl = self.doc_lengths.get(doc_id, 0)
+        length_norm = 1 - b + b * (dl / avg_dl) if avg_dl else 1.0
+        return (tf * (k1 + 1)) / (tf + k1 * length_norm)
+
+    def get_bm25_idf(self, term: str) -> float:
+        tokens = tokenize_string(term)
+        if len(tokens) != 1:
+            raise ValueError(f"Expected a single token, got {len(tokens)}: {tokens}")
+        N = len(self.docmap)
+        df = len(self.index.get(tokens[0], set()))
+        return math.log((N - df + 0.5) / (df + 0.5) + 1)
+
+    def get_tfidf(self, doc_id: int, term: str) -> float:
+        return self.get_tf(doc_id, term) * self.get_idf(term)
+
+    def get_idf(self, term: str) -> float:
+        tokens = tokenize_string(term)
+        stemmed = tokens[0] if tokens else term.lower()
+        total = len(self.docmap)
+        matches = len(self.index.get(stemmed, set()))
+        return math.log((total + 1) / (matches + 1))
+
+    def get_tf(self, doc_id: int, term: str) -> int:
+        tokens = tokenize_string(term)
+        if len(tokens) > 1:
+            raise ValueError(f"Expected a single token, got {len(tokens)}: {tokens}")
+        if not tokens:
+            return 0
+        return self.term_frequencies.get(doc_id, Counter())[tokens[0]]
+
+    def get_documents(self, term: str) -> list[int]:
+        return sorted(self.index.get(term.lower(), set()))
+
+    def build(self) -> None:
+        for doc_id, movie in enumerate(load_movies(), 1):
+            self.docmap[doc_id] = movie
+            self.__add_document(doc_id, f"{movie['title']} {movie['description']}")
+
+    def save(self) -> None:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(os.path.join(CACHE_DIR, "index.pkl"), "wb") as f:
+            pickle.dump(self.index, f)
+        with open(os.path.join(CACHE_DIR, "docmap.pkl"), "wb") as f:
+            pickle.dump(self.docmap, f)
+        with open(os.path.join(CACHE_DIR, "term_frequencies.pkl"), "wb") as f:
+            pickle.dump(self.term_frequencies, f)
+        with open(os.path.join(CACHE_DIR, "doc_lengths.pkl"), "wb") as f:
+            pickle.dump(self.doc_lengths, f)
+
+    def load(self) -> None:
+        index_path = os.path.join(CACHE_DIR, "index.pkl")
+        docmap_path = os.path.join(CACHE_DIR, "docmap.pkl")
+        tf_path = os.path.join(CACHE_DIR, "term_frequencies.pkl")
+        dl_path = os.path.join(CACHE_DIR, "doc_lengths.pkl")
+        if not all(os.path.exists(p) for p in [index_path, docmap_path, tf_path, dl_path]):
+            raise FileNotFoundError("Index files not found. Run 'build' first.")
+        with open(index_path, "rb") as f:
+            self.index = pickle.load(f)
+        with open(docmap_path, "rb") as f:
+            self.docmap = pickle.load(f)
+        with open(tf_path, "rb") as f:
+            self.term_frequencies = pickle.load(f)
+        with open(dl_path, "rb") as f:
+            self.doc_lengths = pickle.load(f)
